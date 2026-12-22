@@ -1,13 +1,17 @@
 // gvs_bench: runs the same ticks and views through every engine (two CPU engines and the GPU engine),
 // checks that all produce identical results, and reports engine time per tick for each view count.
 // The CPU figure that counts is the best of the two CPU engines.
+// Also timed: encoding every view's update message (what the server does before sending), so that
+// "end to end" = engine time + encoding = data in, messages for all clients ready.
 #include "engine.h"
 #include "loadviews.h"
 #include "machine.h"
+#include "protocol.h"
 #include "sim.h"
 #include "thread_pool.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -28,6 +32,7 @@ struct Args {
     std::string json;
     std::string pin;
     bool randomViewport = false;
+    bool encode = true;
     CpuConfig cpu;
     GpuConfig gpu;
 };
@@ -49,6 +54,7 @@ void usage() {
         "  --viewport MODE     top: views mostly look at the first rows (default);\n"
         "                      random: every tick each view jumps to a random position in its result set\n"
         "  --no-validate       skip the result comparison between engines\n"
+        "  --no-encode         skip timing the encoding of the view update messages\n"
         "  --json FILE         also write results and machine details as JSON\n"
         "  --seed N            simulation seed (42)");
 }
@@ -74,6 +80,7 @@ bool parseArgs(int argc, char** argv, Args& a) {
         else if (k == "--groups") a.gpu.groupsPerSlot = uint32_t(std::atoi(val()));
         else if (k == "--viewport") a.randomViewport = std::string(val()) == "random";
         else if (k == "--no-validate") a.validate = false;
+        else if (k == "--no-encode") a.encode = false;
         else if (k == "--json") a.json = val();
         else if (k == "--seed") a.sim.seed = uint64_t(std::atoll(val()));
         else {
@@ -101,13 +108,21 @@ double pct(std::vector<double> v, double p) {
     return v[std::min(v.size() - 1, size_t(p * double(v.size() - 1) + 0.5))];
 }
 
+double maxOf(const std::vector<double>& v) { return v.empty() ? 0 : *std::max_element(v.begin(), v.end()); }
+
 struct Series {
-    std::vector<double> total, upload, derive, views;
+    std::vector<double> total, upload, derive, views, gpu, readback;
+    std::vector<double> stage[SELECT_STAGES];
+    std::vector<double> e2e;  // total + encoding of all view updates, same tick
 };
 
 struct Row {
     uint32_t views = 0;
     std::vector<Series> eng;  // per engine
+    std::vector<double> encode;   // ms to encode every view's update message (one thread, as the server does)
+    std::vector<double> updates;  // changed base cells per tick
+    uint64_t encodeBytes = 0;     // bytes produced by the last measured tick
+    int validatedTicks = 0;
     int mismatches = 0;       // vs the first engine
     std::string firstDiff;
 };
@@ -202,8 +217,26 @@ int main(int argc, char** argv) {
                 row.eng[e].upload.push_back(st.uploadMs);
                 row.eng[e].derive.push_back(st.deriveMs);
                 row.eng[e].views.push_back(st.viewsMs);
+                row.eng[e].gpu.push_back(st.gpuMs);
+                row.eng[e].readback.push_back(st.readbackMs);
+                for (uint32_t i = 0; i < SELECT_STAGES; ++i) row.eng[e].stage[i].push_back(st.stageMs[i]);
+            }
+            if (t >= a.warmup) {
+                row.updates.push_back(double(updates.size()));
+                double encMs = 0;
+                if (a.encode) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    uint64_t bytes = 0;
+                    for (size_t i = 0; i < params.size(); ++i)
+                        bytes += encodeViewUpdate(store, uint32_t(i), tick, params[i], res[E - 1][i]).size();
+                    encMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    row.encode.push_back(encMs);
+                    row.encodeBytes = bytes;
+                }
+                for (size_t e = 0; e < E; ++e) row.eng[e].e2e.push_back(row.eng[e].total.back() + encMs);
             }
             if (t >= a.warmup && a.validate) {
+                if (E > 1) ++row.validatedTicks;
                 for (size_t e = 1; e < E; ++e) {
                     std::string first;
                     const int bad = compareResults(res[0], res[e], &first);
@@ -247,13 +280,40 @@ int main(int argc, char** argv) {
         if (r.mismatches) std::printf("        first difference: %s\n", r.firstDiff.c_str());
     }
     std::printf("\nspeedup = best CPU engine p50 / gpu p50\n");
-    if (!rows.empty()) {
-        const Row& r = rows.back();
-        for (size_t e = 0; e < E; ++e)
-            std::printf("last run, %s p50: upload %.1f ms, derive %.1f ms, views %.1f ms\n",
-                        engines[e]->name().c_str(), pct(r.eng[e].upload, 0.5), pct(r.eng[e].derive, 0.5),
-                        pct(r.eng[e].views, 0.5));
+
+    std::printf("\nlatency per tick, ms (p50 / p95 / p99 / max); end to end = engine + encoding all view updates\n\n");
+    for (const Row& r : rows) {
+        for (size_t e = 0; e < E; ++e) {
+            const Series& s = r.eng[e];
+            std::printf("%7u %-10s engine %8.1f / %8.1f / %8.1f / %8.1f", r.views, engines[e]->name().c_str(),
+                        pct(s.total, 0.5), pct(s.total, 0.95), pct(s.total, 0.99), maxOf(s.total));
+            if (a.encode)
+                std::printf("   end to end %8.1f / %8.1f / %8.1f / %8.1f", pct(s.e2e, 0.5), pct(s.e2e, 0.95),
+                            pct(s.e2e, 0.99), maxOf(s.e2e));
+            std::printf("\n");
+        }
+        if (a.encode)
+            std::printf("%7u %-10s %.1f / %.1f ms, %.1f MB per tick\n", r.views, "encode", pct(r.encode, 0.5),
+                        pct(r.encode, 0.95), double(r.encodeBytes) / 1e6);
     }
+
+    std::printf("\nwhere the time goes, p50 ms per tick (%.0f changed cells per tick)\n\n",
+                rows.empty() ? 0.0 : pct(rows.back().updates, 0.5));
+    for (const Row& r : rows)
+        for (size_t e = 0; e < E; ++e) {
+            const Series& s = r.eng[e];
+            if (int(e) != gpuIdx) {
+                std::printf("%7u %-10s derive %.1f, views %.1f\n", r.views, engines[e]->name().c_str(),
+                            pct(s.derive, 0.5), pct(s.views, 0.5));
+                continue;
+            }
+            std::printf("%7u %-10s host: upload %.1f, wait for GPU %.1f, readback %.1f | GPU: derive %.1f, views %.1f\n",
+                        r.views, "gpu", pct(s.upload, 0.5), pct(s.gpu, 0.5), pct(s.readback, 0.5), pct(s.derive, 0.5),
+                        pct(s.views, 0.5));
+            std::printf("%7s %-10s", "", "select");
+            for (uint32_t i = 0; i < SELECT_STAGES; ++i)
+                std::printf(" %s %.1f%s", SELECT_STAGE_NAMES[i], pct(s.stage[i], 0.5), i + 1 < SELECT_STAGES ? "," : "\n");
+        }
 
     if (!a.json.empty()) {
         std::ofstream f(a.json);
@@ -267,8 +327,12 @@ int main(int argc, char** argv) {
         f << "],\n  \"gpu_slots\": " << a.gpu.slots << ",\n  \"gpu_groups\": " << a.gpu.groupsPerSlot
           << ",\n  \"rows\": " << store.rows << ",\n  \"instruments\": " << store.instruments
           << ",\n  \"viewport\": \"" << (a.randomViewport ? "random" : "top") << "\""
-          << ",\n  \"ticks\": " << a.ticks << ",\n  \"validated\": " << (a.validate && E > 1 ? "true" : "false")
-          << ",\n  \"results\": [\n";
+          << ",\n  \"ticks\": " << a.ticks << ",\n  \"warmup\": " << a.warmup << ",\n  \"seed\": " << a.sim.seed
+          << ",\n  \"fills_per_tick\": " << a.sim.fillsPerTick << ",\n  \"new_per_tick\": " << a.sim.newPerTick
+          << ",\n  \"md_move_share\": " << a.sim.mdMoveShare
+          << ",\n  \"validated\": " << (a.validate && E > 1 ? "true" : "false") << ",\n  \"engines\": [";
+        for (size_t e = 0; e < E; ++e) f << (e ? ", " : "") << '"' << engines[e]->name() << '"';
+        f << "],\n  \"results\": [\n";
         for (size_t i = 0; i < rows.size(); ++i) {
             const Row& r = rows[i];
             const int b = bestCpu(r);
@@ -279,10 +343,36 @@ int main(int argc, char** argv) {
             if (gpuIdx >= 0)
                 f << ", \"gpu_p50\": " << pct(r.eng[gpuIdx].total, 0.5)
                   << ", \"gpu_p95\": " << pct(r.eng[gpuIdx].total, 0.95);
-            for (size_t e = 0; e < E; ++e)
-                f << ", \"" << engines[e]->name() << "\": {\"p50\": " << pct(r.eng[e].total, 0.5)
-                  << ", \"p95\": " << pct(r.eng[e].total, 0.95) << "}";
-            f << ", \"mismatches\": " << r.mismatches << "}" << (i + 1 < rows.size() ? "," : "") << "\n";
+            auto dist = [&](const std::vector<double>& v) {
+                f << "{\"p50\": " << pct(v, 0.5) << ", \"p95\": " << pct(v, 0.95) << ", \"p99\": " << pct(v, 0.99)
+                  << ", \"max\": " << maxOf(v) << "}";
+            };
+            for (size_t e = 0; e < E; ++e) {
+                const Series& s = r.eng[e];
+                f << ",\n     \"" << engines[e]->name() << "\": {\"p50\": " << pct(s.total, 0.5) << ", \"p95\": "
+                  << pct(s.total, 0.95) << ", \"p99\": " << pct(s.total, 0.99) << ", \"max\": " << maxOf(s.total)
+                  << ", \"derive_p50\": " << pct(s.derive, 0.5) << ", \"views_p50\": " << pct(s.views, 0.5);
+                if (a.encode) {
+                    f << ", \"end_to_end\": ";
+                    dist(s.e2e);
+                }
+                if (int(e) == gpuIdx) {
+                    f << ", \"upload_p50\": " << pct(s.upload, 0.5) << ", \"gpu_wait_p50\": " << pct(s.gpu, 0.5)
+                      << ", \"readback_p50\": " << pct(s.readback, 0.5) << ", \"select_stages_p50\": {";
+                    for (uint32_t k = 0; k < SELECT_STAGES; ++k)
+                        f << (k ? ", " : "") << '"' << SELECT_STAGE_NAMES[k] << "\": " << pct(s.stage[k], 0.5);
+                    f << "}";
+                }
+                f << "}";
+            }
+            if (a.encode) {
+                f << ",\n     \"encode\": ";
+                dist(r.encode);
+                f << ", \"encode_bytes\": " << r.encodeBytes;
+            }
+            f << ",\n     \"updates_p50\": " << pct(r.updates, 0.5) << ", \"measured_ticks\": " << r.updates.size()
+              << ", \"validated_ticks\": " << r.validatedTicks << ", \"mismatches\": " << r.mismatches << "}"
+              << (i + 1 < rows.size() ? "," : "") << "\n";
         }
         f << "  ]\n}\n";
         std::printf("\nwrote %s\n", a.json.c_str());

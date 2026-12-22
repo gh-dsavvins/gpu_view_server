@@ -19,11 +19,20 @@ struct ViewResult {
     std::vector<PivotCell> pivot;  // indexed by pivot group id
 };
 
+// Stages of the GPU radix select, in execution order. Pass 0 walks the whole table (histogram, then
+// scatter of the survivors); passes 1..7 walk only the surviving candidates.
+constexpr uint32_t SELECT_STAGES = 10;
+inline constexpr const char* SELECT_STAGE_NAMES[SELECT_STAGES] = {
+    "hist0", "scatter0", "pass1", "pass2", "pass3", "pass4", "pass5", "pass6", "pass7", "final"};
+
 struct RunStats {
-    double totalMs = 0;   // wall clock of run()
-    double uploadMs = 0;  // host -> GPU copies (GPU only)
-    double deriveMs = 0;  // derived-column recalculation
-    double viewsMs = 0;   // filter + sort/select + pivot for all views
+    double totalMs = 0;     // wall clock of run()
+    double uploadMs = 0;    // host -> GPU copies and command submission (GPU only)
+    double deriveMs = 0;    // derived-column recalculation
+    double viewsMs = 0;     // filter + sort/select + pivot for all views
+    double gpuMs = 0;       // wall clock from submission until every GPU has finished (GPU only)
+    double readbackMs = 0;  // copying the results out of GPU-visible memory (GPU only)
+    double stageMs[SELECT_STAGES] = {};  // GPU time per select stage, summed over all batches (GPU only)
 };
 
 class Engine {

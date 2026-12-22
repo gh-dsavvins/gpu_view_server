@@ -44,6 +44,7 @@ constexpr uint32_t RES_PIVOT = RES_ROWS + MAX_LIMIT;
 constexpr uint32_t RES_STRIDE = RES_PIVOT + MAX_GROUPS * PIVOT_STRIDE;
 static_assert(RES_PIVOT == 260 && RES_STRIDE == 3844);
 constexpr uint32_t PASSES = 8;
+static_assert(SELECT_STAGES == PASSES + 2);
 constexpr uint32_t DERIVE_GROUPS = 4096;
 
 enum Bind : uint32_t { B_COLS, B_INST, B_PARAMS, B_STATE, B_HIST, B_CAND, B_OUT, B_PIVOT, B_DISP, B_UPD, B_RES, B_COUNT };
@@ -83,6 +84,7 @@ struct Device {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     VkQueryPool queries = VK_NULL_HANDLE;
+    uint32_t queryCap = 0, queryUsed = 0;  // timestamps: start, after derive, then one per select stage per batch
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkDescriptorPool dpool = VK_NULL_HANDLE;
@@ -170,16 +172,27 @@ public:
         }
         stats.uploadMs = msSince(t0);
 
-        stats.deriveMs = stats.viewsMs = 0;
+        stats.deriveMs = stats.viewsMs = stats.gpuMs = stats.readbackMs = 0;
+        for (double& v : stats.stageMs) v = 0;
         out.resize(views.size());
         for (Device& d : devs_) {
+            const auto tWait = Clock::now();
             VK_CHECK(vkWaitForFences(d.dev, 1, &d.fence, VK_TRUE, UINT64_MAX));
-            if (d.queries) {
-                uint64_t ts[3];
-                if (vkGetQueryPoolResults(d.dev, d.queries, 0, 3, sizeof ts, ts, sizeof(uint64_t),
-                                          VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-                    stats.deriveMs = std::max(stats.deriveMs, double(ts[1] - ts[0]) * d.tsPeriodNs / 1e6);
-                    stats.viewsMs = std::max(stats.viewsMs, double(ts[2] - ts[1]) * d.tsPeriodNs / 1e6);
+            stats.gpuMs += msSince(tWait);
+            const auto tRead = Clock::now();
+            if (d.queries && d.queryUsed >= 2) {
+                ts_.resize(d.queryUsed);
+                if (vkGetQueryPoolResults(d.dev, d.queries, 0, d.queryUsed, ts_.size() * sizeof(uint64_t), ts_.data(),
+                                          sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                    // Timestamps are in execution order; a step that goes backwards counts as zero.
+                    auto ms = [&](uint32_t from, uint32_t to) {
+                        return ts_[to] > ts_[from] ? double(ts_[to] - ts_[from]) * d.tsPeriodNs / 1e6 : 0.0;
+                    };
+                    stats.deriveMs = std::max(stats.deriveMs, ms(0, 1));
+                    stats.viewsMs = std::max(stats.viewsMs, ms(1, d.queryUsed - 1));
+                    double stage[SELECT_STAGES] = {};
+                    for (uint32_t q = 2; q < d.queryUsed; ++q) stage[(q - 2) % SELECT_STAGES] += ms(q - 1, q);
+                    for (uint32_t i = 0; i < SELECT_STAGES; ++i) stats.stageMs[i] = std::max(stats.stageMs[i], stage[i]);
                 }
             }
             const auto* res = static_cast<const uint32_t*>(d.b[B_RES].map);
@@ -196,6 +209,7 @@ public:
                     o.pivot[g] = {c[0], i64(c + 1), i64(c + 3), i64(c + 5)};
                 }
             }
+            stats.readbackMs += msSince(tRead);
         }
         synced_ = true;
         lastTick_ = tick;
@@ -270,13 +284,8 @@ private:
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         VK_CHECK(vkCreateFence(d.dev, &fci, nullptr, &d.fence));
 
-        if (qf[fam].timestampValidBits > 0 && props.limits.timestampPeriod > 0) {
-            VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-            qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-            qpi.queryCount = 3;
-            VK_CHECK(vkCreateQueryPool(d.dev, &qpi, nullptr, &d.queries));
-            d.tsPeriodNs = props.limits.timestampPeriod;
-        }
+        // The timestamp query pool is sized in ensure(), once the number of batches is known.
+        if (qf[fam].timestampValidBits > 0 && props.limits.timestampPeriod > 0) d.tsPeriodNs = props.limits.timestampPeriod;
 
         VkDescriptorSetLayoutBinding binds[B_COUNT];
         for (uint32_t i = 0; i < B_COUNT; ++i)
@@ -402,6 +411,19 @@ private:
             create(d, b, need + need / 2, usage, mem);
             return true;
         };
+        if (d.tsPeriodNs > 0) {
+            const uint32_t batches = (nViews + d.slotCap - 1) / d.slotCap;
+            d.queryUsed = 2 + batches * SELECT_STAGES;
+            if (d.queryCap < d.queryUsed) {
+                if (d.queries) vkDestroyQueryPool(d.dev, d.queries, nullptr);
+                d.queries = VK_NULL_HANDLE;
+                d.queryCap = d.queryUsed + d.queryUsed / 2;
+                VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+                qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+                qpi.queryCount = d.queryCap;
+                VK_CHECK(vkCreateQueryPool(d.dev, &qpi, nullptr, &d.queries));
+            }
+        }
         const VkDeviceSize views = std::max(1u, nViews);
         grow(d.staging, VkDeviceSize(d.m) * 8 + views * sizeof(ViewParams), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HOST_WRITE);
         rebind |= grow(d.b[B_PARAMS], views * sizeof(ViewParams), storage, DEVICE);
@@ -488,7 +510,11 @@ private:
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         VK_CHECK(vkBeginCommandBuffer(cb, &bi));
-        if (d.queries) vkCmdResetQueryPool(cb, d.queries, 0, 3);
+        if (d.queries) vkCmdResetQueryPool(cb, d.queries, 0, d.queryUsed);
+        uint32_t q = 2;  // next select-stage timestamp
+        auto stamp = [&] {
+            if (d.queries) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, d.queries, q++);
+        };
 
         const VkDeviceSize instBytes = VkDeviceSize(d.m) * 8;
         VkBufferCopy instCopy{0, 0, instBytes};
@@ -514,7 +540,9 @@ private:
             // x = slot, y = row group, so the batch's views walk the same rows together.
             dispatch(d, K_HIST0, pc, pc.nb, cfg_.groupsPerSlot);
             dispatch(d, K_DECIDE, pc, 1, pc.nb);
+            stamp();  // hist0
             dispatch(d, K_SCATTER0, pc, pc.nb, cfg_.groupsPerSlot);
+            stamp();  // scatter0
             for (uint32_t p = 1; p < PASSES; ++p) {
                 pc.pass = p;
                 pc.srcHalf = (p - 1) & 1;
@@ -522,10 +550,11 @@ private:
                 dispatchIndirect(d, K_HIST, pc);
                 dispatch(d, K_DECIDE, pc, 1, pc.nb);
                 dispatchIndirect(d, K_SCATTER, pc);
+                stamp();  // pass p
             }
             dispatch(d, K_FINAL, pc, 1, pc.nb);
+            stamp();  // final
         }
-        if (d.queries) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, d.queries, 2);
 
         VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         hb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -538,6 +567,7 @@ private:
     GpuConfig cfg_;
     VkInstance instance_ = VK_NULL_HANDLE;
     std::vector<Device> devs_;
+    std::vector<uint64_t> ts_;
     bool synced_ = false;
     uint64_t lastTick_ = 0;
 };
